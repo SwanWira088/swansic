@@ -1,12 +1,9 @@
 package com.swan.swansic
 
 import android.content.Intent
-import android.content.ComponentName
-import android.content.Context
-import android.media.MediaMetadata
-import android.media.session.MediaSessionManager
-import android.media.session.PlaybackState
+import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
+import android.util.Base64
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -17,67 +14,34 @@ import io.flutter.plugin.common.MethodChannel
 import java.io.File
 
 class SwansicActivity : AudioServiceActivity() {
-    private val providers = mapOf(
-        "com.google.android.apps.youtube.music" to "YouTube Music",
-        "com.apple.android.music" to "Apple Music",
-        "com.jio.media.jiobeats" to "JioSaavn",
-        "com.spotify.music" to "Spotify"
-    )
-    private fun sessions() = (getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager)
-        .getActiveSessions(ComponentName(this, SwansicMediaAccess::class.java))
-        .filter { providers.containsKey(it.packageName) }
+    @Suppress("DEPRECATION")
+    private fun signingCertificates(info: PackageInfo): Set<String> {
+        val signers = if (Build.VERSION.SDK_INT >= 28) info.signingInfo?.apkContentsSigners else info.signatures
+        return signers?.map { Base64.encodeToString(it.toByteArray(), Base64.NO_WRAP) }?.toSet() ?: emptySet()
+    }
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.swan.swansic/updater").setMethodCallHandler { call, result ->
             try {
                 val file = File(File(cacheDir, "swansic-updates"), "app-release.apk")
                 when (call.method) {
-                    "mediaPermission" -> {
-                        startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                        result.success(null)
-                    }
-                    "sessions" -> {
-                        result.success(sessions().map { c ->
-                            val state = c.playbackState
-                            mapOf("package" to c.packageName, "provider" to providers[c.packageName],
-                                "title" to (c.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: ""),
-                                "artist" to (c.metadata?.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: ""),
-                                "playing" to (state?.state == PlaybackState.STATE_PLAYING),
-                                "actions" to (state?.actions ?: 0L))
-                        })
-                    }
-                    "control" -> {
-                        val pkg = call.argument<String>("package")
-                        val command = call.argument<String>("command")
-                        val c = sessions().firstOrNull { it.packageName == pkg } ?: throw IllegalStateException("Sesi musik tidak tersedia")
-                        val flag = when(command) {
-                            "play" -> PlaybackState.ACTION_PLAY
-                            "pause" -> PlaybackState.ACTION_PAUSE
-                            "next" -> PlaybackState.ACTION_SKIP_TO_NEXT
-                            "previous" -> PlaybackState.ACTION_SKIP_TO_PREVIOUS
-                            else -> throw IllegalArgumentException("Kontrol tidak dikenal")
-                        }
-                        val actions = c.playbackState?.actions ?: 0L
-                        if ((actions and flag) == 0L && !((command == "play" || command == "pause") && (actions and PlaybackState.ACTION_PLAY_PAUSE) != 0L)) throw IllegalStateException("Kontrol tidak didukung penyedia")
-                        when(command) {
-                            "play" -> c.transportControls.play()
-                            "pause" -> c.transportControls.pause()
-                            "next" -> c.transportControls.skipToNext()
-                            "previous" -> c.transportControls.skipToPrevious()
-                        }
-                        result.success(null)
-                    }
                     "path" -> { file.parentFile!!.mkdirs(); result.success(file.absolutePath) }
                     "install" -> {
                         if (!file.isFile) throw IllegalStateException("APK belum tersedia")
                         @Suppress("DEPRECATION")
-                        val candidate = packageManager.getPackageArchiveInfo(file.absolutePath, 0)
+                        val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
+                        @Suppress("DEPRECATION")
+                        val candidate = packageManager.getPackageArchiveInfo(file.absolutePath, flags)
                             ?: throw IllegalArgumentException("APK tidak valid")
                         @Suppress("DEPRECATION")
-                        val installed = packageManager.getPackageInfo(packageName, 0)
+                        val installed = packageManager.getPackageInfo(packageName, flags)
                         @Suppress("DEPRECATION")
                         val newer = if (Build.VERSION.SDK_INT >= 28) candidate.longVersionCode > installed.longVersionCode else candidate.versionCode > installed.versionCode
                         if (candidate.packageName != packageName || !newer) throw IllegalArgumentException("Identitas atau versionCode APK tidak sesuai")
+                        val installedSigners = signingCertificates(installed)
+                        if (installedSigners.isEmpty() || signingCertificates(candidate) != installedSigners) {
+                            throw IllegalArgumentException("Signing key berbeda dari SWANSIC yang terpasang. APK ditolak.")
+                        }
                         if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
                             startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
                             result.success("permission")

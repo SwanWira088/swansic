@@ -1,5 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+import 'package:crypto/crypto.dart';
+import 'package:file_selector/file_selector.dart';
+import 'package:path_provider/path_provider.dart';
 import 'dart:math' as math;
 import 'listenbrainz.dart';
 import 'package:flutter/foundation.dart';
@@ -15,8 +19,9 @@ Uri audiusUri(String path, [Map<String, String> query = const {}]) =>
 
 class Track {
   const Track({required this.id, required this.title, required this.artist,
-    required this.art, required this.seconds, required this.genre});
-  final String id, title, artist, art, genre;
+    required this.art, required this.seconds, required this.genre,
+    this.provider = 'Audius', this.media = '', this.license = ''});
+  final String id, title, artist, art, genre, provider, media, license;
   final int seconds;
   factory Track.fromJson(Map<String, dynamic> j) {
     final user = j['user'];
@@ -24,10 +29,22 @@ class Track {
     return Track(id: '${j['id'] ?? ''}', title: '${j['title'] ?? 'Untitled'}',
       artist: '${j['artist'] ?? (user is Map ? user['name'] : null) ?? 'Unknown artist'}',
       art: '${j['art'] ?? (artwork is Map ? artwork['480x480'] ?? artwork['150x150'] ?? artwork['1000x1000'] : null) ?? ''}',
-      seconds: (num.tryParse('${j['duration'] ?? 0}') ?? 0).round(), genre: '${j['genre'] ?? ''}');
+      seconds: (num.tryParse('${j['duration'] ?? 0}') ?? 0).round(), genre: '${j['genre'] ?? ''}', provider: '${j['provider'] ?? 'Audius'}', media: '${j['media'] ?? ''}', license: '${j['license'] ?? ''}');
   }
-  Map<String,dynamic> toJson() => {'id':id,'title':title,'artist':artist,'art':art,'duration':seconds,'genre':genre};
-  AudioSource get source => AudioSource.uri(audiusUri('tracks/${Uri.encodeComponent(id)}/stream'),
+  Map<String,dynamic> toJson() => {'id':id,'title':title,'artist':artist,'art':art,'duration':seconds,'genre':genre,'provider':provider,'media':media,'license':license};
+  Uri? get licenseUri {
+    final u=Uri.tryParse(license);
+    return u!=null && ['http','https'].contains(u.scheme) && (u.host=='creativecommons.org'||u.host=='www.creativecommons.org') ? u.replace(scheme:'https') : null;
+  }
+  Uri get audioUri {
+    if (provider == 'Audius') return audiusUri('tracks/${Uri.encodeComponent(id)}/stream');
+    if (provider == 'Local' && media.isNotEmpty && RegExp(r'^local-[a-f0-9]{64}$').hasMatch(id)) return Uri.file(media);
+    final uri = Uri.tryParse(media);
+    if (provider == 'Jamendo' && RegExp(r'^jamendo-\d+$').hasMatch(id) && uri != null && uri.scheme == 'https' &&
+        (uri.host == 'jamendo.com' || uri.host.endsWith('.jamendo.com'))) return uri;
+    throw const FormatException('Sumber audio tidak didukung');
+  }
+  AudioSource get source => AudioSource.uri(audioUri,
     tag: MediaItem(id: id, title: title, artist: artist, duration: seconds > 0 ? Duration(seconds:seconds) : null,
       artUri: art.startsWith('https://') ? Uri.tryParse(art) : null));
 }
@@ -41,7 +58,7 @@ class Music extends ChangeNotifier {
   bool _submitted=false;
   void _sampleListen(){
     final t=current;
-    if(t==null||changing||!listenBrainz.connected){_listenId=null;_listenMs=0;return;}
+    if(t==null||t.provider=='Local'||changing||!listenBrainz.connected){_listenId=null;_listenMs=0;return;}
     final pos=player.position.inMilliseconds;
     if(_listenId!=t.id||(_lastPosition>5000&&pos<1000)){
       _listenId=t.id;_listenMs=0;_submitted=false;_lastPosition=pos;_startedAt=DateTime.now().millisecondsSinceEpoch~/1000;return;
@@ -54,12 +71,14 @@ class Music extends ChangeNotifier {
       _submitted=true;unawaited(listenBrainz.submit(t.title,t.artist,_startedAt));
     }
   }
-  String exportBackup()=>jsonEncode({'format':'swansic-library-v1','favorites':favorites,'history':history,'playlists':playlists});
+  // Local audio and device-specific paths never leave the device in a backup.
+  List<Track> _portable(List<Track> ts) => ts.where((t) => t.provider != 'Local').toList();
+  String exportBackup()=>jsonEncode({'format':'swansic-library-v1','favorites':_portable(favorites),'history':_portable(history),'playlists':{for(final e in playlists.entries)e.key:_portable(e.value)}});
   Future<void> restoreBackup(String raw) async {
     if(raw.length>4000000)throw const FormatException('Backup terlalu besar');
     final data=jsonDecode(raw);
     if(data is! Map||data['format']!='swansic-library-v1'||data['playlists'] is! Map)throw const FormatException('Format backup SWANSIC tidak valid');
-    List<Track> decode(dynamic value){if(value is! List||value.length>10000)throw const FormatException('Daftar lagu tidak valid');return value.map((e){if(e is! Map||e['id'] is! String||e['title'] is! String||e['artist'] is! String||!RegExp(r'^[A-Za-z0-9_-]{1,100}$').hasMatch(e['id']))throw const FormatException('Data lagu tidak valid');return Track.fromJson(Map<String,dynamic>.from(e));}).toList();}
+    List<Track> decode(dynamic value){if(value is! List||value.length>10000)throw const FormatException('Daftar lagu tidak valid');return value.map((e){if(e is! Map||e['id'] is! String||e['title'] is! String||e['artist'] is! String||!RegExp(r'^[A-Za-z0-9_-]{1,100}$').hasMatch(e['id']))throw const FormatException('Data lagu tidak valid');final t=Track.fromJson(Map<String,dynamic>.from(e)); if(t.provider=='Local')throw const FormatException('File lokal harus diimpor kembali'); t.audioUri; return t;}).toList();}
     final fav=decode(data['favorites']);final hist=decode(data['history']);final restored=<String,List<Track>>{};
     final lists=data['playlists'] as Map;if(lists.length>1000)throw const FormatException('Playlist terlalu banyak');
     for(final entry in lists.entries){if(entry.key is! String||(entry.key as String).trim().isEmpty)throw const FormatException('Nama playlist tidak valid');restored[entry.key as String]=decode(entry.value);}
@@ -70,6 +89,60 @@ class Music extends ChangeNotifier {
     favorites=f;history=h;playlists..clear()..addAll(p);refresh();
   }
   final _prefs = SharedPreferencesAsync();
+  List<Track> localTracks = [];
+  String jamendoId = '';
+  String youtubeKey = '';
+  bool importing = false;
+  Future<void> configureSources(String jamendo, String youtube) async {
+    jamendoId = jamendo.trim(); youtubeKey = youtube.trim();
+    await _prefs.setString('jamendoClientId',jamendoId);
+    await _prefs.setString('youtubeApiKey',youtubeKey);
+    refresh();
+  }
+  Future<int> importLocal() async {
+    if(importing) return 0;
+    importing=true; refresh();
+    var count=0;
+    try {
+      final selected=await openFiles(acceptedTypeGroups: [const XTypeGroup(label: 'Audio', extensions: ['mp3','flac','m4a','aac','wav','ogg','opus'])]);
+      if(selected.isEmpty)return 0;
+      final dir=Directory('${(await getApplicationSupportDirectory()).path}/swansic-audio');
+      await dir.create(recursive:true);
+      for(final f in selected){
+        final path=f.path;
+        
+        final file=File(path);
+        final ext=f.name.split('.').last.toLowerCase();
+        if(!['mp3','flac','m4a','aac','wav','ogg','opus'].contains(ext))continue;
+        final digest=await sha256.bind(file.openRead()).first;
+        final id='local-$digest';
+        if(localTracks.any((t)=>t.id==id))continue;
+        final dest=File('${dir.path}/$digest.$ext');
+        final partial=File('${dest.path}.part');
+        try{await file.copy(partial.path);await partial.rename(dest.path);}catch(_){if(await partial.exists())await partial.delete();rethrow;}
+        localTracks.add(Track(id:id,title:f.name.replaceFirst(RegExp(r'\.[^.]+$'),''),artist:'Musik pribadi',art:'',seconds:0,genre:'',provider:'Local',media:dest.path));
+        await _prefs.setString('localTracks',jsonEncode(localTracks));count++;
+      }
+      return count;
+    }finally{importing=false;refresh();}
+  }
+  Future<List<Track>> searchJamendo(String q,{int offset=0}) async {
+    if(jamendoId.isEmpty)return [];
+    final r=await _client.get(Uri.https('api.jamendo.com','/v3.0/tracks/',{'client_id':jamendoId,'format':'json','limit':'50','offset':'$offset','search':q,'audioformat':'mp32'})).timeout(const Duration(seconds:18));
+    if(r.statusCode!=200)throw Exception('Jamendo HTTP ${r.statusCode}');
+    final json=jsonDecode(r.body) as Map;
+    if(json['headers'] is! Map || json['headers']['status']!='success')throw const FormatException('Periksa Jamendo Client ID');
+    final tracks=<Track>[];
+    for(final j in (json['results'] as List? ?? [])){
+      if(j is! Map)continue;
+      final id='${j['id']??''}', license='${j['license_ccurl']??''}';
+      if(!RegExp(r'^\d+$').hasMatch(id)||license.isEmpty)continue;
+      final t=Track(id:'jamendo-$id',title:'${j['name']??''}',artist:'${j['artist_name']??''}',art:'${j['image']??''}',seconds:(num.tryParse('${j['duration']??0}')??0).round(),genre:'',provider:'Jamendo',media:'${j['audio']??''}',license:license);
+      try{t.audioUri;if(t.licenseUri!=null)tracks.add(t);}catch(_){}
+    }
+    return tracks;
+  }
+
   final _client = http.Client();
   final _subscriptions = <StreamSubscription<dynamic>>[];
   Timer? _sleepTimer;
@@ -110,6 +183,9 @@ class Music extends ChangeNotifier {
     _subscriptions.add(player.errorStream.listen((e) { playbackError = 'Audio tidak tersedia: ${e.message ?? e.code}'; refresh(); }));
     try {
       List<Track> decode(String? data) => data == null ? [] : (jsonDecode(data) as List).map((e) => Track.fromJson(Map<String,dynamic>.from(e as Map))).toList();
+      localTracks=decode(await _prefs.getString('localTracks'));
+      jamendoId=await _prefs.getString('jamendoClientId')??'';
+      youtubeKey=await _prefs.getString('youtubeApiKey')??'';
       favorites = decode(await _prefs.getString('favorites'));
       history = decode(await _prefs.getString('history'));
       final saved = await _prefs.getString('playlists');
@@ -153,16 +229,19 @@ class Music extends ChangeNotifier {
     searchError=null;searching=q.isNotEmpty;refresh();
     if(q.isEmpty)return;
     try{
-      final found=await _fetch('tracks/search',{'query':q,'limit':'$pageSize','offset':'$_resultOffset'});
-      if(generation==_searchGeneration){final next=_merge(append?results:[],found);moreResults=found.isNotEmpty&&(!append||next.length>results.length);results=next;_resultOffset+=pageSize;}
-    }catch(e){if(generation==_searchGeneration)searchError='Pencarian gagal. Coba kembali. ($e)';}
-    finally{if(generation==_searchGeneration){searching=false;refresh();}}
+      final messages=<String>[];
+      Future<List<Track>> safe(Future<List<Track>> f,String source) async {try{return await f;}catch(_){messages.add('$source tidak dapat dimuat');return [];}}
+      final pages=await Future.wait([safe(_fetch('tracks/search',{'query':q,'limit':'$pageSize','offset':'$_resultOffset'}),'Audius'),safe(searchJamendo(q,offset:_resultOffset),'Jamendo')]);
+      final local=append?<Track>[]:localTracks.where((t)=>'${t.title} ${t.artist}'.toLowerCase().contains(q.toLowerCase())).toList();
+      final found=[...local,...pages.expand((p)=>p)];
+      if(generation==_searchGeneration){final next=_merge(append?results:[],found);moreResults=pages.any((p)=>p.length>=pageSize)&&(!append||next.length>results.length);results=next;_resultOffset+=pageSize;searchError=messages.isEmpty?null:messages.join(' Â· ');}
+    }finally{if(generation==_searchGeneration){searching=false;refresh();}}
   }
   Future<void> play(Track t, List<Track> context) async {
     if(changing) return;
     changing = true; playbackError = null; refresh();
     try {
-      if(current?.id == t.id) { await player.seek(Duration.zero); }
+      if(current?.id == t.id && queue.length==context.length && listEquals(queue.map((e)=>e.id).toList(),context.map((e)=>e.id).toList())) { await player.seek(Duration.zero); }
       else {
         final unique = <String,Track>{for(final item in context) item.id:item, t.id:t};
         queue = unique.values.toList();
