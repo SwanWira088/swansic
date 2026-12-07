@@ -1,0 +1,82 @@
+name: SWANSIC Android release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: swansic-release-main
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Determine version and check release
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          value=$(sed -nE 's/^version: ([0-9]+\.[0-9]+\.[0-9]+)\+([0-9]+)[[:space:]]*$/\1+\2/p' pubspec.yaml)
+          [[ "$value" =~ ^[0-9]+\.[0-9]+\.[0-9]+\+[0-9]+$ ]]
+          tag="v${value%+*}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' | python3 -c 'import sys,re; versions=[tuple(map(int,m.groups())) for line in sys.stdin if (m:=re.fullmatch(r"[vV]?(\d+)\.(\d+)\.(\d+)",line.strip()))]; print(".".join(map(str,max(versions))) if versions else "0.0.0")')
+          if python3 -c 'import sys; sys.exit(0 if tuple(map(int,sys.argv[1].split(".")))>tuple(map(int,sys.argv[2].split("."))) else 1)' "${value%+*}" "$latest"; then
+            echo 'publish=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'publish=false' >> "$GITHUB_OUTPUT"
+            echo 'No release: increase pubspec.yaml version and build number before publishing.'
+          fi
+      - uses: actions/setup-java@v4
+        if: steps.version.outputs.publish == 'true'
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: subosito/flutter-action@v2
+        if: steps.version.outputs.publish == 'true'
+        with:
+          flutter-version: '3.50.2'
+          channel: stable
+          cache: true
+      - name: Configure signing
+        if: steps.version.outputs.publish == 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.SWANSIC_KEYSTORE_BASE64 }}
+          SWANSIC_STORE_PASSWORD: ${{ secrets.SWANSIC_STORE_PASSWORD }}
+          SWANSIC_KEY_ALIAS: ${{ secrets.SWANSIC_KEY_ALIAS }}
+          SWANSIC_KEY_PASSWORD: ${{ secrets.SWANSIC_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for v in KEYSTORE_B64 SWANSIC_STORE_PASSWORD SWANSIC_KEY_ALIAS SWANSIC_KEY_PASSWORD; do
+            if [[ -z "${!v}" ]]; then echo "Missing signing secret: $v"; exit 1; fi
+          done
+          umask 077
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/swansic-signing.keystore"
+          echo "SWANSIC_KEYSTORE=$RUNNER_TEMP/swansic-signing.keystore" >> "$GITHUB_ENV"
+      - name: Test and build signed APK
+        if: steps.version.outputs.publish == 'true'
+        env:
+          SWANSIC_STORE_PASSWORD: ${{ secrets.SWANSIC_STORE_PASSWORD }}
+          SWANSIC_KEY_ALIAS: ${{ secrets.SWANSIC_KEY_ALIAS }}
+          SWANSIC_KEY_PASSWORD: ${{ secrets.SWANSIC_KEY_PASSWORD }}
+        run: |
+          flutter pub get
+          flutter analyze --no-fatal-infos
+          flutter test
+          flutter build apk --release --dart-define=SWANSIC_UPDATE_REPO=SwanWira088/swansic
+      - name: Publish release
+        if: steps.version.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          gh release create "$TAG" build/app/outputs/flutter-apk/app-release.apk --target "$GITHUB_SHA" --title "SWANSIC $TAG" --generate-notes --latest
+      - name: Remove temporary signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/swansic-signing.keystore"

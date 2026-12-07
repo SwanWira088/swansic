@@ -7,6 +7,8 @@ import 'package:just_audio/just_audio.dart';
 import 'package:just_audio_background/just_audio_background.dart';
 import 'music.dart';
 import 'updates.dart';
+import 'install_update.dart';
+import 'integrations.dart';
 import 'global_search.dart';
 
 const ink = Color(0xff09090d), purple = Color(0xff6838a0), wine = Color(0xff6b2d3a), lilac = Color(0xffd5b9ff), muted = Color(0xffb8aebf);
@@ -55,8 +57,8 @@ class MusicShell extends StatefulWidget {const MusicShell({super.key});@override
 class _MusicShellState extends State<MusicShell> with WidgetsBindingObserver{
   final music=Music();final updates=Updates();final search=TextEditingController();Timer? debounce;int tab=0;
   String? _announced; bool _updateDialog=false;
-  void updateChanged(){if(!mounted)return;setState((){});final r=updates.release;if(r==null||_announced==r.version||_updateDialog)return;_announced=r.version;_updateDialog=true;WidgetsBinding.instance.addPostFrameCallback((_)async{if(!mounted)return;await showDialog<void>(context:context,builder:(ctx)=>AlertDialog(title:Text('SWANSIC ${r.version} tersedia'),content:SingleChildScrollView(child:Text(r.notes.isEmpty?'Pembaruan tersedia. Unduh APK terbaru dari repository rilis.':r.notes)),actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('Nanti')),FilledButton(onPressed:(){Navigator.pop(ctx);openExternal(context,r.download);},child:const Text('Unduh APK'))]));_updateDialog=false;});}
-  void openUpdates()=>Navigator.of(context).push(MaterialPageRoute(builder:(_)=>UpdatePage(updates:updates)));
+  void updateChanged(){if(!mounted)return;setState((){});final r=updates.release;if(r==null||_announced==r.version||_updateDialog)return;_announced=r.version;_updateDialog=true;WidgetsBinding.instance.addPostFrameCallback((_)async{if(!mounted)return;await showDialog<void>(context:context,builder:(ctx)=>AlertDialog(title:Text('SWANSIC ${r.version} tersedia'),content:SingleChildScrollView(child:Text(r.notes.isEmpty?'Pembaruan tersedia. Unduh APK terbaru dari repository rilis.':r.notes)),actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('Nanti')),FilledButton(onPressed:(){Navigator.pop(ctx);showInstallUpdate(context,r);},child:const Text('Unduh & instal'))]));_updateDialog=false;});}
+  void openUpdates()=>Navigator.of(context).push(MaterialPageRoute(builder:(_)=>UpdatePage(updates:updates, onIntegrations:()=>Navigator.of(context).push(MaterialPageRoute(builder:(_)=>IntegrationsPage(music:music))))));
   void openGlobal()=>Navigator.of(context).push(MaterialPageRoute(builder:(_)=>GlobalSearchPage(initialQuery:search.text)));
   @override void didChangeAppLifecycleState(AppLifecycleState state){if(state==AppLifecycleState.resumed)unawaited(updates.check());}
 

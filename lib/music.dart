@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
+import 'listenbrainz.dart';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:just_audio/just_audio.dart';
@@ -32,6 +34,41 @@ class Track {
 
 class Music extends ChangeNotifier {
   final player = AudioPlayer();
+  final listenBrainz=ListenBrainz();
+  Timer? _listenTimer;
+  String? _listenId;
+  int _listenMs=0,_lastPosition=0,_startedAt=0;
+  bool _submitted=false;
+  void _sampleListen(){
+    final t=current;
+    if(t==null||changing||!listenBrainz.connected){_listenId=null;_listenMs=0;return;}
+    final pos=player.position.inMilliseconds;
+    if(_listenId!=t.id||(_lastPosition>5000&&pos<1000)){
+      _listenId=t.id;_listenMs=0;_submitted=false;_lastPosition=pos;_startedAt=DateTime.now().millisecondsSinceEpoch~/1000;return;
+    }
+    final delta=pos-_lastPosition;_lastPosition=pos;
+    if(!player.playing||player.processingState!=ProcessingState.ready)return;
+    if(delta>0&&delta<=2500)_listenMs+=delta;
+    final duration=player.duration?.inMilliseconds??t.seconds*1000;
+    if(!_submitted&&duration>30000&&_listenMs>=math.min(duration~/2,240000)){
+      _submitted=true;unawaited(listenBrainz.submit(t.title,t.artist,_startedAt));
+    }
+  }
+  String exportBackup()=>jsonEncode({'format':'swansic-library-v1','favorites':favorites,'history':history,'playlists':playlists});
+  Future<void> restoreBackup(String raw) async {
+    if(raw.length>4000000)throw const FormatException('Backup terlalu besar');
+    final data=jsonDecode(raw);
+    if(data is! Map||data['format']!='swansic-library-v1'||data['playlists'] is! Map)throw const FormatException('Format backup SWANSIC tidak valid');
+    List<Track> decode(dynamic value){if(value is! List||value.length>10000)throw const FormatException('Daftar lagu tidak valid');return value.map((e){if(e is! Map||e['id'] is! String||e['title'] is! String||e['artist'] is! String||!RegExp(r'^[A-Za-z0-9_-]{1,100}$').hasMatch(e['id']))throw const FormatException('Data lagu tidak valid');return Track.fromJson(Map<String,dynamic>.from(e));}).toList();}
+    final fav=decode(data['favorites']);final hist=decode(data['history']);final restored=<String,List<Track>>{};
+    final lists=data['playlists'] as Map;if(lists.length>1000)throw const FormatException('Playlist terlalu banyak');
+    for(final entry in lists.entries){if(entry.key is! String||(entry.key as String).trim().isEmpty)throw const FormatException('Nama playlist tidak valid');restored[entry.key as String]=decode(entry.value);}
+    // Merge rather than replacing existing entries.
+    final f=_merge(favorites,fav);final h=_merge(history,hist).take(50).toList();final p=<String,List<Track>>{...playlists};
+    for(final e in restored.entries){p[e.key]=_merge(p[e.key]??[],e.value);}
+    await _prefs.setString('favorites',jsonEncode(f));await _prefs.setString('history',jsonEncode(h));await _prefs.setString('playlists',jsonEncode(p));
+    favorites=f;history=h;playlists..clear()..addAll(p);refresh();
+  }
   final _prefs = SharedPreferencesAsync();
   final _client = http.Client();
   final _subscriptions = <StreamSubscription<dynamic>>[];
@@ -61,6 +98,7 @@ class Music extends ChangeNotifier {
   bool liked(Track t) => favorites.any((f) => f.id == t.id);
   void refresh() { if (!_disposed) notifyListeners(); }
   Future<void> init() async {
+    _listenTimer=Timer.periodic(const Duration(seconds:1),(_)=>_sampleListen());
     _subscriptions.add(player.playerStateStream.listen((_) => refresh()));
     _subscriptions.add(player.currentIndexStream.listen((_) {
       final t = current;
@@ -154,5 +192,5 @@ class Music extends ChangeNotifier {
   void addToPlaylist(String name, Track t) { final list=playlists[name]; if(list==null || list.any((e)=>e.id==t.id)) return; list.add(t); unawaited(_save('playlists',playlists)); refresh(); }
   void removeFromPlaylist(String name,Track t) { playlists[name]?.removeWhere((e)=>e.id==t.id); unawaited(_save('playlists',playlists)); refresh(); }
   void deletePlaylist(String name) { playlists.remove(name); unawaited(_save('playlists',playlists)); refresh(); }
-  @override void dispose() { _disposed=true; _sleepTimer?.cancel(); for(final s in _subscriptions) { unawaited(s.cancel()); } _client.close(); unawaited(player.dispose()); super.dispose(); }
+  @override void dispose() { _disposed=true; _sleepTimer?.cancel(); _listenTimer?.cancel(); listenBrainz.dispose(); for(final s in _subscriptions) { unawaited(s.cancel()); } _client.close(); unawaited(player.dispose()); super.dispose(); }
 }

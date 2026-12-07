@@ -46,3 +46,10 @@ app.*.map.json
 
 # Widget Preview related
 .widget_preview/
+
+# SWANSIC signing and local backups
+.swansic-backup-*/
+*.jks
+*.keystore
+**/key.properties
+.env

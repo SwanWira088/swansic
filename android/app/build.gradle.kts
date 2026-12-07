@@ -29,11 +29,22 @@ android {
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        if (!System.getenv("SWANSIC_KEYSTORE").isNullOrBlank()) {
+            create("swansicRelease") {
+                storeFile = file(System.getenv("SWANSIC_KEYSTORE"))
+                storePassword = System.getenv("SWANSIC_STORE_PASSWORD")
+                keyAlias = System.getenv("SWANSIC_KEY_ALIAS")
+                keyPassword = System.getenv("SWANSIC_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
             // TODO: Add your own signing config for the release build.
             // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("swansicRelease") ?: signingConfigs.getByName("debug")
         }
     }
 }
@@ -46,4 +57,8 @@ kotlin {
 
 flutter {
     source = "../.."
+}
+
+ dependencies {
+    implementation("androidx.core:core:1.13.1")
 }
